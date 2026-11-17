@@ -4,3 +4,4 @@
 *.ipa
 *.dmg
 .DS_Store
+/dist
