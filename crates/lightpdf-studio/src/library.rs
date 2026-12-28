@@ -179,7 +179,7 @@ fn view_and_sort(s: &mut Studio, ui: &mut egui::Ui, with_label: bool) {
     }
     let sort = s.storage.lib.settings.sort;
     let combo = if with_label { egui::ComboBox::new("sort", tr("Sortieren")) } else { egui::ComboBox::from_id_salt("sort") };
-    combo
+    let r = combo
         .selected_text(match sort {
             SortBy::Recent => tr("Zuletzt geöffnet"),
             SortBy::Added => tr("Hinzugefügt"),
@@ -193,6 +193,10 @@ fn view_and_sort(s: &mut Studio, ui: &mut egui::Ui, with_label: bool) {
             ui.selectable_value(st, SortBy::Name, tr("Name"));
             ui.selectable_value(st, SortBy::Size, tr("Größe"));
         });
+    if !with_label {
+        // no visible label on phones: screen readers still get a name
+        r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, tr("Sortieren")));
+    }
     if s.storage.lib.settings.sort != sort {
         s.storage.save();
     }

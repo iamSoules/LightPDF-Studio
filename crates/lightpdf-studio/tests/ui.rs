@@ -462,3 +462,30 @@ fn notched_mouse_wheel_glides() {
     let y2 = rd(&h).offset.y;
     assert!((y2 - (y0 - 120.0)).abs() < 1.0, "arrives exactly ({y0} → {y2})");
 }
+
+#[test]
+fn phone_and_tablet_layouts_are_accessible() {
+    // The harness fails if any widget lacks an accessible name. The phone layout has its own
+    // header and bottom toolbar, so check it (and a tablet) explicitly.
+    for (size, ppp) in [([400.0, 860.0], 3.0), ([1024.0, 1366.0], 2.0)] {
+        let dir = std::env::temp_dir().join(format!("lightpdf-ui-{}", lightpdf_core::model::uid()));
+        let mut h = Harness::builder()
+            .with_size(size)
+            .with_pixels_per_point(ppp)
+            .with_step_dt(1.0 / 60.0)
+            .build_eframe(move |cc| Studio::with_dir(cc, dir, false));
+        h.step(); // library
+        h.state_mut().import_files(vec![IncomingFile { name: "Test.pdf".into(), bytes: fixture(), origin: None }], true);
+        for _ in 0..400 {
+            h.step();
+            if matches!(h.state().screen, Screen::Reader(_)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for tool in [Tool::Hand, Tool::Ink, Tool::Text] {
+            reader(&mut h).tool = tool;
+            h.step(); // reader with its toolbars
+        }
+    }
+}

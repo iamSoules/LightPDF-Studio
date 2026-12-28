@@ -464,7 +464,9 @@ pub fn to_color_image(bmp: &Bitmap, reading: Reading) -> egui::ColorImage {
     let size = [bmp.w as usize, bmp.h as usize];
     let pixels: Vec<Color32> = if reading == Reading::Night {
         bmp.rgba
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| {
                 let (r, g, b) = (255 - p[0], 255 - p[1], 255 - p[2]);
                 Color32::from_rgb((r as u16 * 235 / 255 + 14) as u8, (g as u16 * 230 / 255 + 14) as u8, (b as u16 * 220 / 255 + 12) as u8)
