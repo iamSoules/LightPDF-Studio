@@ -8,6 +8,7 @@
 mod canvas;
 mod chrome;
 mod paint;
+pub mod tiles;
 
 use crate::app::{BrowsePurpose, Screen, Studio};
 use crate::dialogs::Dialog;
@@ -153,20 +154,6 @@ struct Snapshot {
     base: Option<Arc<Vec<u8>>>,
 }
 
-pub struct PageTex {
-    pub tex: TextureHandle,
-    pub scale: f64,
-    pub rotation: i32,
-}
-
-pub struct Detail {
-    pub page: usize,
-    pub region: lightpdf_core::model::Rect,
-    pub scale: f64,
-    pub rotation: i32,
-    pub tex: TextureHandle,
-}
-
 #[derive(Default)]
 pub struct Search {
     pub open: bool,
@@ -189,6 +176,34 @@ pub enum Draw {
 }
 
 pub const THUMB_TAG: u64 = u64::MAX;
+
+/// Everything derived from the PDF bytes that's expensive to compute: done off the UI thread.
+pub struct Prepared {
+    pool: RenderPool,
+    links: Vec<Link>,
+    outline: Vec<OutlineItem>,
+    has_form: bool,
+}
+
+/// Parses the document for display (renderer threads, links, outline). Runs on any thread.
+pub fn prepare(ctx: &egui::Context, base: &[u8]) -> Result<Prepared, String> {
+    let display = ops::display_copy(base).unwrap_or_else(|_| base.to_vec());
+    let ctx2 = ctx.clone();
+    let pool = RenderPool::new(Arc::new(display), None, Arc::new(move || ctx2.request_repaint())).map_err(|e| e.to_string())?;
+    Ok(Prepared { pool, links: ops::links(base), outline: ops::outline(base), has_form: ops::has_form(base) })
+}
+
+/// A document change waiting for its background preparation.
+struct Loading {
+    rx: std::sync::mpsc::Receiver<Result<Prepared, String>>,
+    base: Arc<Vec<u8>>,
+    annots: Vec<Annotation>,
+    /// Snapshot to push onto the undo stack once applied (page operations), none for undo/redo.
+    undo: Option<Snapshot>,
+}
+
+/// Pixels uploaded to GPU textures so far (for benchmarks and the performance overlay).
+pub static UPLOADED_PX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Reader {
     pub meta: DocMeta,
@@ -217,13 +232,9 @@ pub struct Reader {
     layout_key: Option<(ScrollMode, bool, i32, usize)>,
     pending_fit: Option<canvas::Fit>,
     pending_goto: Option<usize>,
-    textures: HashMap<usize, PageTex>,
-    detail: Option<Detail>,
+    pub tiles: tiles::Tiles,
     pub thumbs: HashMap<usize, TextureHandle>,
     thumb_req: HashSet<usize>,
-    requested: HashMap<usize, (f64, i32)>,
-    detail_req: Option<(usize, lightpdf_core::model::Rect, f64, i32)>,
-    tag: u64,
     last_zoom_change: f64,
     reading_applied: Reading,
     pub text: HashMap<usize, Arc<PageText>>,
@@ -259,6 +270,21 @@ pub struct Reader {
     pub organizer: Option<crate::organizer::Organizer>,
     author: String,
     toast_hint: Option<String>,
+    loading: Option<Loading>,
+    /// Running zoom animation (double tap, zoom buttons).
+    zoom_anim: Option<canvas::ZoomAnim>,
+    /// Remaining smooth-scroll distance from notched mouse wheels.
+    wheel_rest: Vec2,
+    /// A finger resting on the page (for long-press): pointer, position, start time.
+    press: Option<(u64, egui::Pos2, f64)>,
+    /// Context menu for a comment (right click / long press): position and comment id.
+    pub ctx_menu: Option<(egui::Pos2, String)>,
+    /// Phones: toolbars hidden while reading (tap to toggle).
+    pub chrome_hidden: bool,
+    /// A single tap that toggles the toolbars, held back until it can't be a double tap.
+    pending_toggle: Option<f64>,
+    /// Screen rect of the open context menu (last frame).
+    ctx_menu_rect: Option<egui::Rect>,
     want_image: bool,
     pending_insert: Option<Vec<u8>>,
 }
@@ -268,6 +294,7 @@ impl Reader {
         ctx: &egui::Context,
         meta: DocMeta,
         imp: ops::Imported,
+        prepared: Prepared,
         password: Option<String>,
         storage: &Storage,
     ) -> Result<Self, String> {
@@ -297,13 +324,9 @@ impl Reader {
             content: Vec2::ZERO,
             layout_key: None,
             pending_fit: Some(canvas::Fit::Auto),
-            textures: HashMap::new(),
-            detail: None,
+            tiles: tiles::Tiles::new(crate::platform::MOBILE),
             thumbs: HashMap::new(),
             thumb_req: HashSet::new(),
-            requested: HashMap::new(),
-            detail_req: None,
-            tag: 1,
             last_zoom_change: 0.0,
             reading_applied: settings.reading,
             text: HashMap::new(),
@@ -341,10 +364,19 @@ impl Reader {
             organizer: None,
             author: settings.author.clone(),
             toast_hint: None,
+            loading: None,
+            zoom_anim: None,
+            wheel_rest: Vec2::ZERO,
+            press: None,
+            ctx_menu: None,
+            chrome_hidden: false,
+            pending_toggle: None,
+            ctx_menu_rect: None,
             want_image: false,
             pending_insert: None,
         };
-        r.load_document(ctx)?;
+        r.apply_prepared(prepared);
+        let _ = ctx;
         Ok(r)
     }
 
@@ -353,21 +385,15 @@ impl Reader {
     }
 
     /// (Re)creates the renderer for the current `base`.
-    fn load_document(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let display = ops::display_copy(&self.base).unwrap_or_else(|_| self.base.to_vec());
-        let ctx2 = ctx.clone();
-        let pool = RenderPool::new(Arc::new(display), None, Arc::new(move || ctx2.request_repaint())).map_err(|e| e.to_string())?;
-        self.pages = pool.pages.clone();
-        self.pool = Some(pool);
-        self.links = ops::links(&self.base);
-        self.outline = ops::outline(&self.base);
-        self.has_form = ops::has_form(&self.base);
-        self.textures.clear();
+    fn apply_prepared(&mut self, p: Prepared) {
+        self.pages = p.pool.pages.clone();
+        self.pool = Some(p.pool);
+        self.links = p.links;
+        self.outline = p.outline;
+        self.has_form = p.has_form;
+        self.tiles.reset(self.view_rot, self.reading_applied);
         self.thumbs.clear();
         self.thumb_req.clear();
-        self.requested.clear();
-        self.detail = None;
-        self.detail_req = None;
         self.text.clear();
         self.text_req.clear();
         self.layout_key = None;
@@ -375,7 +401,49 @@ impl Reader {
         self.search.hits.clear();
         self.search.active_query.clear();
         self.current_page = self.current_page.min(self.pages.len().saturating_sub(1));
-        Ok(())
+    }
+
+    /// Prepares `base` in the background; document and comments switch together when ready.
+    fn load_async(&mut self, ctx: &egui::Context, base: Arc<Vec<u8>>, annots: Vec<Annotation>, undo: Option<Snapshot>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ctx2, b) = (ctx.clone(), base.clone());
+        std::thread::Builder::new()
+            .name("lightpdf-load".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let _ = tx.send(prepare(&ctx2, &b));
+                ctx2.request_repaint();
+            })
+            .expect("spawn loader");
+        self.loading = Some(Loading { rx, base, annots, undo });
+        self.selected = None;
+        self.editing = None;
+    }
+
+    /// Applies a finished background load (called every frame).
+    fn poll_loading(&mut self) {
+        let Some(l) = &self.loading else { return };
+        let Ok(res) = l.rx.try_recv() else { return };
+        let l = self.loading.take().unwrap();
+        match res {
+            Ok(p) => {
+                if let Some(snap) = l.undo {
+                    self.undo.push(snap);
+                    self.redo.clear();
+                }
+                self.base = l.base;
+                self.annots = l.annots;
+                self.dirty = true;
+                self.selected = None;
+                self.editing = None;
+                self.apply_prepared(p);
+            }
+            Err(e) => self.toast_hint = Some(e),
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some()
     }
 
     pub fn set_pen_only(&mut self, on: bool) {
@@ -420,10 +488,9 @@ impl Reader {
 
     fn restore(&mut self, ctx: &egui::Context, s: Snapshot) -> Snapshot {
         let cur = self.snapshot(s.base.is_some());
-        self.annots = s.annots;
-        if let Some(b) = s.base {
-            self.base = b;
-            let _ = self.load_document(ctx);
+        match s.base {
+            Some(b) => self.load_async(ctx, b, s.annots, None),
+            None => self.annots = s.annots,
         }
         self.selected = None;
         self.editing = None;
@@ -507,17 +574,8 @@ impl Reader {
 
     /// Replaces the underlying PDF (page operations, redaction, forms) – undoable.
     pub fn set_base(&mut self, ctx: &egui::Context, base: Vec<u8>, annots: Vec<Annotation>) {
-        let s = self.snapshot(true);
-        self.undo.push(s);
-        self.redo.clear();
-        self.base = Arc::new(base);
-        self.annots = annots;
-        self.dirty = true;
-        self.selected = None;
-        self.editing = None;
-        if let Err(e) = self.load_document(ctx) {
-            log::error!("reload: {e}");
-        }
+        let snap = self.snapshot(true);
+        self.load_async(ctx, Arc::new(base), annots, Some(snap));
     }
 
     /// Runs a page operation on the document *with* its comments, so they move with
@@ -688,30 +746,26 @@ impl Reader {
                 p[2] = (b as f32 * 0.86 + 12.0) as u8;
             }
         }
+        UPLOADED_PX.fetch_add(bmp.w as u64 * bmp.h as u64, std::sync::atomic::Ordering::Relaxed);
         let img = egui::ColorImage::from_rgba_unmultiplied([bmp.w as usize, bmp.h as usize], &rgba);
         ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
     }
 
     /// Takes finished renders from the pool.
-    fn poll_renders(&mut self, ctx: &egui::Context, reading: Reading) {
+    fn poll_renders(&mut self, ctx: &egui::Context, _reading: Reading) {
         let Some(pool) = &self.pool else { return };
         let outs: Vec<Output> = pool.results.try_iter().collect();
         for o in outs {
             match o {
-                Output::Rendered { page, scale, rotation, region, tag, bitmap } => {
+                Output::Rendered { page, rotation, tag, bitmap, .. } => {
                     if tag == THUMB_TAG {
                         let t = self.upload(ctx, format!("th{page}"), &bitmap, Reading::Normal);
                         self.thumbs.insert(page, t);
-                    } else if let Some(region) = region {
-                        if rotation == self.view_rot {
-                            let tex = self.upload(ctx, format!("detail{page}"), &bitmap, reading);
-                            self.detail = Some(Detail { page, region, scale, rotation, tex });
-                        }
-                    } else if rotation == self.view_rot {
-                        let tex = self.upload(ctx, format!("p{page}"), &bitmap, reading);
-                        self.textures.insert(page, PageTex { tex, scale, rotation });
+                    } else {
+                        self.tiles.on_render(page, rotation, tag, bitmap);
                     }
                 }
+                Output::Tile { key, bitmap } => self.tiles.on_tile(key, bitmap),
                 Output::Text { page, text } => {
                     self.text_req.remove(&page);
                     self.text.insert(page, Arc::new(text));

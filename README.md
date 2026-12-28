@@ -16,6 +16,14 @@ Version 3 ist eine Neuentwicklung von LightPDF Studio 2 (React + Electron + Capa
   - Abgesichert durch Unit-Tests, einen Fuzz-Test mit 3000 zufälligen Mehrfinger-Abläufen und UI-Tests, die die echte App mit synthetischen Touch-Ereignissen steuern.
 - **Kompatibel:** Kommentare aus LightPDF Studio 2 (`/LPData`) lassen sich weiter bearbeiten. Die Android-App verwendet dieselbe App-ID und denselben Schlüssel und installiert sich als Update über v2.
 
+### Flüssig auf Touch und Desktop
+
+- **Kachel-Rendering mit Zoomstufen** (`crates/lightpdf-studio/src/reader/tiles.rs`): Seiten werden in 512-px-Kacheln auf festen Zoomstufen (√2-Schritte) im Hintergrund gerendert. Während eines Pinch werden vorhandene Kacheln nur auf der GPU skaliert; scharfe Kacheln folgen, sobald die Finger ruhen. Eine kleine Vorschau jeder Seite liegt darunter – keine weißen Seiten beim Wischen.
+- Uploads zur GPU sind pro Bild begrenzt, der Kachel-Speicher hat ein festes Budget (Telefon ≈ 96 MB, Desktop ≈ 160 MB). Öffnen und Seitenoperationen bereiten das PDF im Hintergrund vor.
+- Gemessen (`cargo test --release -p lightpdf-studio --test perf -- --ignored --nocapture`, Telefon 3×, Tablet 2×, Desktop 1×): längstes Bild im UI-Thread beim Scrollen, Wischen, Pinch-Zoom und Verschieben ≤ 6 ms, kein Bild über dem 120-Hz-Budget von 8,3 ms (vorher bis 57 ms). Im Leerlauf 0 % CPU.
+- **Touch:** Wischen mit echter Fingergeschwindigkeit (ruht der Finger vor dem Loslassen, gibt es keinen Schwung), Doppeltipp zoomt animiert, langes Drücken öffnet das Kontextmenü eines Kommentars, ein Tippen blendet beim Lesen die Leisten aus, Bedienelemente mindestens 44 pt.
+- **Desktop:** Mausrad gleitet statt zu springen (Trackpads bleiben 1:1), Rechtsklick-Menü für Kommentare, Strg+Rad/Trackpad-Zoom, Tastaturkürzel, Hover-Cursor.
+
 ## Funktionen
 
 | Bereich | Funktionen |

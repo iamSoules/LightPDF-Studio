@@ -11,7 +11,7 @@ pub const STAMPS: [(&str, &str); 5] =
 
 fn tool_button(ui: &mut egui::Ui, r: &mut Reader, t: Tool, pal: &Palette, touch: bool) {
     let sel = r.tool == t;
-    let size = if touch { vec2(44.0, 40.0) } else { vec2(34.0, 30.0) };
+    let size = if touch { vec2(48.0, 44.0) } else { vec2(34.0, 30.0) };
     let mut text = RichText::new(t.icon()).size(if touch { 19.0 } else { 16.0 });
     if sel {
         text = text.color(pal.accent);
@@ -48,6 +48,11 @@ impl Reader {
             Tool::Image if self.opts.pending_image.is_none() => self.want_image = true,
             _ => {}
         }
+    }
+
+    /// Toolbars hidden: full screen, or a tap while reading on a touch screen.
+    pub fn hide_chrome(&self) -> bool {
+        self.fullscreen || (self.chrome_hidden && self.tool == Tool::Hand && self.dialog.is_none())
     }
 
     fn tools_of_tab(&self) -> Vec<Tool> {
@@ -89,11 +94,9 @@ impl Reader {
 
         if reading != self.reading_applied {
             self.reading_applied = reading;
-            self.textures.clear();
-            self.requested.clear();
-            self.detail = None;
-            self.detail_req = None;
+            self.tiles.reset(self.view_rot, reading);
         }
+        self.poll_loading();
         self.poll_renders(&ctx, reading);
         if !self.search.active_query.is_empty() {
             self.run_search();
@@ -115,7 +118,7 @@ impl Reader {
         }
 
         // ---------------------------------------------------------------- top bar
-        if !self.fullscreen {
+        if !self.hide_chrome() {
             egui::Panel::top("rd-top")
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(8, 6)).stroke(Stroke::new(1.0, pal.line)))
                 .show(ui, |ui| {
@@ -139,7 +142,7 @@ impl Reader {
                     }
                 });
         }
-        if narrow && !self.fullscreen {
+        if narrow && !self.hide_chrome() {
             egui::Panel::bottom("rd-bottom")
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(6, 6)).stroke(Stroke::new(1.0, pal.line)))
                 .show(ui, |ui| {
@@ -148,7 +151,7 @@ impl Reader {
         }
 
         // ---------------------------------------------------------------- search bar
-        if self.search.open && !self.fullscreen {
+        if self.search.open && !self.hide_chrome() {
             egui::Panel::top("rd-search").frame(egui::Frame::new().fill(pal.bg2).inner_margin(egui::Margin::symmetric(10, 6))).show(
                 ui,
                 |ui| {
@@ -197,7 +200,7 @@ impl Reader {
         }
 
         // ---------------------------------------------------------------- side panel
-        if let Some(side) = self.side.filter(|_| !self.fullscreen) {
+        if let Some(side) = self.side.filter(|_| !self.hide_chrome()) {
             let w = if narrow { ctx.content_rect().width() * 0.62 } else { 230.0 };
             egui::Panel::left("rd-side").exact_size(w).resizable(false).frame(egui::Frame::new().fill(pal.bg2).inner_margin(8)).show(
                 ui,
@@ -254,7 +257,14 @@ impl Reader {
                             egui::CursorIcon::Grab
                         }
                     }
-                    Tool::Select => egui::CursorIcon::Default,
+                    Tool::Select => {
+                        // desktop: show that a comment can be grabbed / right-clicked
+                        if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| self.annot_at(p).is_some() || self.handle_at(p).is_some()) {
+                            egui::CursorIcon::Grab
+                        } else {
+                            egui::CursorIcon::Default
+                        }
+                    }
                     Tool::Text | Tool::Highlight | Tool::Underline | Tool::Strike => egui::CursorIcon::Text,
                     _ => egui::CursorIcon::Crosshair,
                 };
@@ -265,7 +275,10 @@ impl Reader {
             self.status_chip(ui, &ctx, &pal, now, touch);
         });
 
-        self.selection_bar(&ctx, &pal);
+        if self.ctx_menu.is_none() {
+            self.selection_bar(&ctx, &pal);
+        }
+        self.context_menu(&ctx, &pal, touch);
         self.text_editor(&ctx, &pal);
         self.note_editor(&ctx, &pal);
         if let Some(org) = &mut self.organizer {
@@ -278,7 +291,7 @@ impl Reader {
                 })
                 .collect();
             let done = org.show(&ctx, &pal, &self.thumbs, self.pages.len(), &sizes);
-            let wanted: Vec<usize> = org.wanted_thumbs.drain(..).collect();
+            let wanted: Vec<usize> = std::mem::take(&mut org.wanted_thumbs);
             for p in wanted {
                 self.request_thumb(p, 150.0);
             }
@@ -398,7 +411,7 @@ impl Reader {
                             for (p, tip) in [("✓", "Haken"), ("✗", "Kreuz"), ("•", "Punkt")] {
                                 if ui
                                     .add_sized(
-                                        [if touch { 44.0 } else { 32.0 }, if touch { 40.0 } else { 30.0 }],
+                                        [if touch { 48.0 } else { 32.0 }, if touch { 44.0 } else { 30.0 }],
                                         egui::Button::selectable(self.tool == Tool::Text && self.opts.preset_text.as_deref() == Some(p), p),
                                     )
                                     .on_hover_text(tr(tip))
@@ -457,12 +470,12 @@ impl Reader {
         ui.separator();
         if ui.button("−").on_hover_text(tr("Verkleinern")).clicked() {
             let c = self.canvas.center();
-            self.zoom_at(c, 1.0 / 1.25, now);
+            self.animate_zoom(c, 1.0 / 1.25, now);
         }
         ui.label(format!("{:.0} %", self.zoom * 100.0));
         if ui.button("+").on_hover_text(tr("Vergrößern")).clicked() {
             let c = self.canvas.center();
-            self.zoom_at(c, 1.25, now);
+            self.animate_zoom(c, 1.25, now);
         }
         if ui.button("↔").on_hover_text(tr("Seitenbreite")).clicked() {
             self.fit(Fit::Width, now);
@@ -475,9 +488,7 @@ impl Reader {
             self.layout_key = None;
             let p = self.current_page;
             self.pending_goto = Some(p);
-            self.textures.clear();
-            self.requested.clear();
-            self.detail = None;
+            self.tiles.reset(self.view_rot, self.reading_applied);
         }
         ui.separator();
         let st = &mut s.storage.lib.settings;
@@ -824,13 +835,20 @@ impl Reader {
                     });
             },
         );
+        if let Some(act) = act {
+            self.annot_action(ctx, &a, act);
+        }
+    }
+
+    /// Actions on a comment, shared by the selection bar and the context menu.
+    fn annot_action(&mut self, ctx: &egui::Context, a: &Annotation, act: &str) {
         match act {
-            Some("comment") => {
+            "comment" => {
                 let text = a.note.clone().unwrap_or_default();
                 self.dialog = Some(Dialog::Comment { id: a.id.clone(), text });
             }
-            Some("edit") => self.start_editing(&a.id),
-            Some("copy") => {
+            "edit" => self.start_editing(&a.id),
+            "copy" => {
                 let t = match &a.kind {
                     Kind::Highlight { text, .. } | Kind::Underline { text, .. } | Kind::Strike { text, .. } => {
                         text.clone().unwrap_or_default()
@@ -840,10 +858,94 @@ impl Reader {
                 self.copy_text(ctx, &t);
                 self.toast_hint = Some(tr("Text kopiert"));
             }
-            Some("dup") => self.duplicate(&a.id),
-            Some("del") => self.delete(&a.id),
+            "dup" => self.duplicate(&a.id),
+            "del" => self.delete(&a.id),
             _ => {}
         }
+    }
+
+    /// Context menu of a comment: right click on desktop, long press on touch screens.
+    /// Big rows on touch, compact on desktop.
+    fn context_menu(&mut self, ctx: &egui::Context, pal: &Palette, touch: bool) {
+        let Some((pos, id)) = self.ctx_menu.clone() else { return };
+        let Some(a) = self.find(&id).cloned() else {
+            self.ctx_menu = None;
+            return;
+        };
+        let mut act: Option<&str> = None;
+        let mut color: Option<&str> = None;
+        let row = if touch { 44.0 } else { 26.0 };
+        // closes on a new press outside it (not on the release of the right click or of the
+        // long-pressing finger that opened it)
+        let outside_press = ctx.input(|i| {
+            (i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+                && i.pointer.interact_pos().is_some_and(|p| self.ctx_menu_rect.is_some_and(|r| !r.contains(p)))
+        });
+        if outside_press || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.ctx_menu = None;
+            self.ctx_menu_rect = None;
+            return;
+        }
+        let r = egui::Area::new(egui::Id::unique("ctx-menu"))
+            .fixed_pos(pos + vec2(4.0, 4.0))
+            .constrain(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(pal.panel).corner_radius(12).show(ui, |ui| {
+                    ui.set_min_width(if touch { 220.0 } else { 170.0 });
+                    let mut item = |ui: &mut egui::Ui, label: String, key: &'static str| {
+                        if ui.add_sized([ui.available_width(), row], egui::Button::new(label).frame(false)).clicked() {
+                            act = Some(key);
+                        }
+                    };
+                    item(ui, format!("{}  {}", crate::icons::NOTE, tr("Kommentar")), "comment");
+                    if matches!(a.kind, Kind::Text { .. } | Kind::Note { .. }) {
+                        item(ui, format!("{}  {}", crate::icons::RENAME, tr("Bearbeiten")), "edit");
+                    }
+                    if a.is_markup() {
+                        item(ui, format!("{}  {}", crate::icons::COPY, tr("Kopieren")), "copy");
+                    } else {
+                        item(ui, format!("{}  {}", crate::icons::DUPLICATE, tr("Duplizieren")), "dup");
+                    }
+                    if !matches!(a.kind, Kind::Image { .. } | Kind::Redact { .. }) {
+                        ui.horizontal_wrapped(|ui| {
+                            let d = if touch { 30.0 } else { 20.0 };
+                            for c in &SWATCHES[..10] {
+                                let (rect, r) = ui.allocate_exact_size(vec2(d, d), Sense::click());
+                                ui.painter().circle_filled(rect.center(), d / 2.0 - 2.0, color_of(c));
+                                if c.eq_ignore_ascii_case(&a.color) {
+                                    ui.painter().circle_stroke(rect.center(), d / 2.0, Stroke::new(2.0, pal.accent));
+                                }
+                                if r.clicked() {
+                                    color = Some(c);
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), row],
+                            egui::Button::new(RichText::new(format!("{}  {}", crate::icons::TRASH, tr("Löschen"))).color(pal.danger))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        act = Some("del");
+                    }
+                });
+            });
+        if let Some(c) = color {
+            let mut b = a.clone();
+            b.color = c.to_string();
+            self.update(b);
+            self.ctx_menu = None;
+        }
+        if let Some(k) = act {
+            self.ctx_menu = None;
+            self.annot_action(ctx, &a, k);
+        }
+        self.ctx_menu_rect = self.ctx_menu.as_ref().map(|_| r.response.rect);
     }
 
     /// In-place editor for text boxes.
@@ -964,10 +1066,10 @@ impl Reader {
             self.search.focus = true;
         } else if cmd && (pressed(Key::Plus) || pressed(Key::Equals)) {
             let c = self.canvas.center();
-            self.zoom_at(c, 1.25, now);
+            self.animate_zoom(c, 1.25, now);
         } else if cmd && pressed(Key::Minus) {
             let c = self.canvas.center();
-            self.zoom_at(c, 0.8, now);
+            self.animate_zoom(c, 0.8, now);
         } else if cmd && pressed(Key::Num0) {
             self.fit(Fit::Width, now);
         } else if pressed(Key::Delete) || pressed(Key::Backspace) {

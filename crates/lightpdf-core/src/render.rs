@@ -326,12 +326,29 @@ impl PageText {
 
 #[derive(Clone, Debug)]
 pub enum Job {
-    Render { page: usize, scale: f64, rotation: i32, region: Option<Rect>, tag: u64 },
-    Text { page: usize },
+    Render {
+        page: usize,
+        scale: f64,
+        rotation: i32,
+        region: Option<Rect>,
+        tag: u64,
+    },
+    /// A tile of a page: `region` in view points at `scale`; `key` identifies it for the caller.
+    Tile {
+        page: usize,
+        scale: f64,
+        rotation: i32,
+        region: Rect,
+        key: u64,
+    },
+    Text {
+        page: usize,
+    },
 }
 
 pub enum Output {
     Rendered { page: usize, scale: f64, rotation: i32, region: Option<Rect>, tag: u64, bitmap: Bitmap },
+    Tile { key: u64, bitmap: Bitmap },
     Text { page: usize, text: PageText },
 }
 
@@ -393,6 +410,12 @@ impl RenderPool {
                                 };
                                 Output::Rendered { page, scale, rotation, region, tag, bitmap }
                             }
+                            Job::Tile { page, scale, rotation, region, key } => {
+                                let Some(bitmap) = render_page(&pdf, &cache, page, scale, rotation, Some(region)) else {
+                                    continue;
+                                };
+                                Output::Tile { key, bitmap }
+                            }
                             Job::Text { page } => Output::Text { page, text: page_text(&pdf, page) },
                         };
                         if tx.send(out).is_err() {
@@ -416,6 +439,32 @@ impl RenderPool {
         self.shared.min_tag.store(tag, Ordering::Relaxed);
         let mut q = self.shared.queue.lock().unwrap();
         q.0.retain(|j| !matches!(j, Job::Render { tag: t, .. } if *t < tag));
+    }
+
+    /// Replaces all queued tile jobs by `jobs` (most important first). Called whenever the
+    /// visible area changes, so tiles that scrolled away or belong to an old zoom level are
+    /// never rendered.
+    /// Returns the keys of tile jobs that were removed before a worker picked them up.
+    pub fn set_tile_queue(&self, jobs: Vec<Job>) -> Vec<u64> {
+        let mut q = self.shared.queue.lock().unwrap();
+        let mut removed = Vec::new();
+        q.0.retain(|j| match j {
+            Job::Tile { key, .. } => {
+                removed.push(*key);
+                false
+            }
+            _ => true,
+        });
+        // workers pop from the back: put the most important job last
+        let n = jobs.len();
+        for j in jobs.into_iter().rev() {
+            q.0.push_back(j);
+        }
+        drop(q);
+        for _ in 0..n.min(4) {
+            self.shared.cv.notify_one();
+        }
+        removed
     }
 
     pub fn clear_queue(&self) {

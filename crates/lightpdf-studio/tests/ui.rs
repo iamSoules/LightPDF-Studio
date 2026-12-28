@@ -26,7 +26,11 @@ fn fixture() -> Vec<u8> {
 
 fn app() -> Harness<'static, Studio> {
     let dir = std::env::temp_dir().join(format!("lightpdf-ui-{}", lightpdf_core::model::uid()));
-    let mut h = Harness::builder().with_size([1000.0, 800.0]).build_eframe(move |cc| Studio::with_dir(cc, dir, false));
+    let mut h = Harness::builder()
+        .with_size([1000.0, 800.0])
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(10_000)
+        .build_eframe(move |cc| Studio::with_dir(cc, dir, false));
     h.state_mut().import_files(vec![IncomingFile { name: "Test.pdf".into(), bytes: fixture(), origin: None }], true);
     for _ in 0..400 {
         h.step();
@@ -320,7 +324,7 @@ fn page_operations_keep_comments_on_their_pages() {
     h.state_mut().screen = Screen::Reader(r);
     for _ in 0..300 {
         h.step();
-        if rd(&h).annots.first().is_some_and(|a| a.page == 3) {
+        if !rd(&h).is_loading() && rd(&h).annots.first().is_some_and(|a| a.page == 3) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -328,5 +332,133 @@ fn page_operations_keep_comments_on_their_pages() {
     assert_eq!(rd(&h).annots.len(), 1);
     assert_eq!(rd(&h).annots[0].page, 3, "the note moved with its page");
     reader(&mut h).undo(&ctx);
+    // the previous document version is prepared in the background
+    for _ in 0..300 {
+        h.step();
+        if !rd(&h).is_loading() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert_eq!(rd(&h).annots[0].page, 1, "page operations are undoable");
+}
+
+#[test]
+fn long_press_on_comment_opens_menu_without_side_effects() {
+    let mut h = app();
+    set_tool(&mut h, Tool::Rect);
+    let p = on_page(&h, 0.4, 0.45);
+    touch(&mut h, 1, TouchPhase::Start, p);
+    for i in 1..=6 {
+        touch(&mut h, 1, TouchPhase::Move, p + egui::vec2(i as f32 * 20.0, i as f32 * 20.0));
+    }
+    touch(&mut h, 1, TouchPhase::End, p + egui::vec2(120.0, 120.0));
+    set_tool(&mut h, Tool::Hand);
+    let c = p + egui::vec2(60.0, 60.0);
+    let y0 = rd(&h).offset.y;
+    touch(&mut h, 2, TouchPhase::Start, c);
+    // hold still for > 0.5 s
+    let t0 = h.ctx.input(|i| i.time);
+    while h.ctx.input(|i| i.time) - t0 < 0.7 {
+        h.step();
+    }
+    assert!(rd(&h).ctx_menu.is_some(), "long press opens the context menu");
+    // moving / lifting the finger afterwards does nothing
+    touch(&mut h, 2, TouchPhase::Move, c + egui::vec2(0.0, -80.0));
+    touch(&mut h, 2, TouchPhase::End, c + egui::vec2(0.0, -80.0));
+    assert_eq!(rd(&h).offset.y, y0, "no scrolling after a long press");
+    assert!(rd(&h).ctx_menu.is_some(), "menu stays open after lifting");
+    assert_eq!(rd(&h).annots.len(), 1);
+}
+
+#[test]
+fn right_click_opens_menu_on_desktop() {
+    let mut h = app();
+    set_tool(&mut h, Tool::Note);
+    let p = on_page(&h, 0.5, 0.5);
+    touch(&mut h, 1, TouchPhase::Start, p);
+    touch(&mut h, 1, TouchPhase::End, p);
+    reader(&mut h).commit_editing();
+    set_tool(&mut h, Tool::Select);
+    // touches were recent: wait so the mouse counts as a mouse
+    let t0 = h.ctx.input(|i| i.time);
+    while h.ctx.input(|i| i.time) - t0 < 1.0 {
+        h.step();
+    }
+    let q = p + egui::vec2(6.0, 6.0);
+    h.event(Event::PointerMoved(q));
+    h.event(Event::PointerButton { pos: q, button: egui::PointerButton::Secondary, pressed: true, modifiers: Default::default() });
+    h.event(Event::PointerButton { pos: q, button: egui::PointerButton::Secondary, pressed: false, modifiers: Default::default() });
+    h.step();
+    assert!(rd(&h).ctx_menu.is_some());
+}
+
+#[test]
+fn double_tap_zooms_smoothly() {
+    let mut h = app();
+    set_tool(&mut h, Tool::Hand);
+    let z0 = rd(&h).zoom;
+    let p = on_page(&h, 0.5, 0.5);
+    for id in [1, 2] {
+        touch(&mut h, id, TouchPhase::Start, p);
+        touch(&mut h, id, TouchPhase::End, p);
+    }
+    h.step();
+    let mid = rd(&h).zoom;
+    assert!(mid > z0 && mid < z0 * 2.0 * 0.99, "animates: not there at once ({z0} → {mid})");
+    for _ in 0..40 {
+        h.step();
+    }
+    let z = rd(&h).zoom;
+    assert!((z / z0 - 2.0).abs() < 0.02, "ends at 2× ({z0} → {z})");
+}
+
+#[test]
+fn tap_hides_and_shows_toolbars_while_reading() {
+    let mut h = app();
+    set_tool(&mut h, Tool::Hand);
+    let p = on_page(&h, 0.5, 0.5);
+    touch(&mut h, 1, TouchPhase::Start, p);
+    touch(&mut h, 1, TouchPhase::End, p);
+    // wait past the double-tap window
+    let t0 = h.ctx.input(|i| i.time);
+    while h.ctx.input(|i| i.time) - t0 < 0.5 {
+        h.step();
+    }
+    assert!(rd(&h).hide_chrome());
+    touch(&mut h, 2, TouchPhase::Start, p);
+    touch(&mut h, 2, TouchPhase::End, p);
+    let t0 = h.ctx.input(|i| i.time);
+    while h.ctx.input(|i| i.time) - t0 < 0.5 {
+        h.step();
+    }
+    assert!(!rd(&h).hide_chrome());
+}
+
+#[test]
+fn notched_mouse_wheel_glides() {
+    let mut h = app();
+    let t0 = h.ctx.input(|i| i.time);
+    while h.ctx.input(|i| i.time) - t0 < 1.0 {
+        h.step();
+    }
+    let p = rd(&h).canvas.center();
+    h.event(Event::PointerMoved(p));
+    h.step();
+    let y0 = rd(&h).offset.y;
+    h.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.step();
+    let y1 = rd(&h).offset.y;
+    assert!(y1 < y0 && y1 > y0 - 120.0 * 0.9, "glides, doesn't jump ({y0} → {y1})");
+    for _ in 0..60 {
+        h.step();
+    }
+    let y2 = rd(&h).offset.y;
+    assert!((y2 - (y0 - 120.0)).abs() < 1.0, "arrives exactly ({y0} → {y2})");
 }

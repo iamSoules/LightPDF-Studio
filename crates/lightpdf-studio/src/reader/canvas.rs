@@ -14,6 +14,17 @@ pub const PAD: f32 = 16.0;
 pub const GAP: f32 = 12.0;
 const MOUSE: PointerId = PointerId(u64::MAX);
 
+#[derive(Clone, Copy, Debug)]
+pub struct ZoomAnim {
+    from: f32,
+    to: f32,
+    center: Pos2,
+    t0: f64,
+}
+
+const ZOOM_ANIM_SECS: f64 = 0.22;
+const LONG_PRESS_SECS: f64 = 0.5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fit {
     Auto,
@@ -193,6 +204,25 @@ impl Reader {
         self.clamp_offset();
     }
 
+    /// Smoothly zooms by `factor` around `center` (ease-out, ~0.2 s).
+    pub fn animate_zoom(&mut self, center: Pos2, factor: f32, now: f64) {
+        let to = (self.zoom * factor).clamp(0.08, 12.0);
+        self.zoom_anim = Some(ZoomAnim { from: self.zoom, to, center, t0: now });
+    }
+
+    fn step_zoom_anim(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(a) = self.zoom_anim else { return };
+        let t = ((now - a.t0) / ZOOM_ANIM_SECS).clamp(0.0, 1.0) as f32;
+        let e = 1.0 - (1.0 - t).powi(3);
+        let z = a.from * (a.to / a.from).powf(e); // geometric: constant perceived speed
+        self.zoom_at(a.center, z / self.zoom, now);
+        if t >= 1.0 {
+            self.zoom_anim = None;
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     pub fn set_zoom(&mut self, z: f32, now: f64) {
         let c = self.canvas.center();
         self.zoom_at(c, z / self.zoom, now);
@@ -328,16 +358,26 @@ impl Reader {
                                 continue;
                             }
                             self.fling = Vec2::ZERO;
+                            self.zoom_anim = None;
+                            self.ctx_menu = None;
                             let first = self.arbiter.is_idle();
                             let intent = self.intent_at(*pos);
                             actions.extend(self.arbiter.down(pid, PointerKind::Touch, [pos.x, pos.y], now, intent));
                             self.taps.down(pid, [pos.x, pos.y], now, first);
+                            self.press =
+                                if first && matches!(self.tool, Tool::Hand | Tool::Select) { Some((pid.0, *pos, now)) } else { None };
                         }
                         egui::TouchPhase::Move => {
+                            if self.press.is_some_and(|(id, p0, _)| id == pid.0 && p0.distance(*pos) > slop) {
+                                self.press = None;
+                            }
                             self.taps.moved(pid, [pos.x, pos.y], slop);
                             actions.extend(self.arbiter.moved(pid, [pos.x, pos.y], now));
                         }
                         egui::TouchPhase::End => {
+                            if self.press.is_some_and(|p| p.0 == pid.0) {
+                                self.press = None;
+                            }
                             let nav = self.arbiter.is_navigating() || self.arbiter.active_pointers() == 0;
                             actions.extend(self.arbiter.up(pid, [pos.x, pos.y], now));
                             if let Some(tp) = self.taps.up(pid, now, self.arbiter.config.tap_time)
@@ -375,6 +415,23 @@ impl Reader {
                         }
                     }
                 }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed: true, .. }
+                    if !touch_recent(self.last_touch) && self.canvas.contains(*pos) && !blocked(*pos) =>
+                {
+                    self.commit_editing();
+                    match self.annot_at(*pos) {
+                        Some(id) => {
+                            self.selected = Some(id.clone());
+                            self.ctx_menu = Some((*pos, id));
+                        }
+                        None => self.ctx_menu = None,
+                    }
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                    if self.ctx_menu.is_some() && !blocked(*pos) =>
+                {
+                    self.ctx_menu = None;
+                }
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, .. } if !touch_recent(self.last_touch) => {
                     if *pressed && self.canvas.contains(*pos) && !blocked(*pos) {
                         self.mouse_down = true;
@@ -392,7 +449,7 @@ impl Reader {
                     self.mouse_down = false;
                     actions.extend(self.arbiter.cancel(MOUSE, now));
                 }
-                egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
+                egui::Event::MouseWheel { unit, delta, modifiers, source, .. } => {
                     let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { continue };
                     if !self.canvas.contains(p) || blocked(p) {
                         continue;
@@ -402,12 +459,22 @@ impl Reader {
                         egui::MouseWheelUnit::Line => *delta * 40.0,
                         egui::MouseWheelUnit::Page => *delta * self.canvas.height(),
                     };
+                    self.fling = Vec2::ZERO;
                     if modifiers.ctrl || modifiers.command {
+                        self.zoom_anim = None;
                         self.zoom_at(p, (px.y / 300.0).exp(), now);
-                    } else if modifiers.shift && px.x == 0.0 {
-                        self.offset.x += px.y;
                     } else {
-                        self.offset += px;
+                        let px = if modifiers.shift && px.x == 0.0 { vec2(px.y, 0.0) } else { px };
+                        let wheel = match source {
+                            egui::MouseWheelSource::Wheel => true,
+                            egui::MouseWheelSource::Unknown => *unit != egui::MouseWheelUnit::Point,
+                            _ => false,
+                        };
+                        if !wheel {
+                            self.offset += px; // trackpads: 1:1, they're already smooth
+                        } else {
+                            self.wheel_rest += px; // notched wheels: glide instead of jumping
+                        }
                     }
                     self.clamp_offset();
                 }
@@ -421,6 +488,21 @@ impl Reader {
             }
         }
         actions.extend(self.arbiter.tick(now));
+        // long press on a comment (touch's right click): context menu
+        if let Some((id, p, t0)) = self.press
+            && now - t0 >= LONG_PRESS_SECS
+        {
+            self.press = None;
+            if let Some(aid) = self.annot_at(p) {
+                // the finger is now "used": no tap, no drag on release
+                actions.extend(self.arbiter.cancel(PointerId(id), now));
+                self.taps.up(PointerId(id), -1e9, 0.0);
+                self.selected = Some(aid.clone());
+                self.ctx_menu = Some((p, aid));
+            }
+        } else if self.press.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
 
         for a in actions {
             match a {
@@ -446,20 +528,48 @@ impl Reader {
             }
         }
 
-        // fling (kinetic scrolling)
+        // fling (kinetic scrolling), frame-time based so it feels the same at 60 and 120 Hz
         let dt = (now - self.last_frame).clamp(0.0, 0.05) as f32;
         self.last_frame = now;
         if self.fling.length() > 8.0 {
             let before = self.offset;
             self.offset += self.fling * dt;
             self.clamp_offset();
-            if (self.offset - before).length() < 0.01 {
-                self.fling = Vec2::ZERO;
+            // hitting an edge stops that direction only
+            for axis in 0..2 {
+                if (self.offset[axis] - before[axis]).abs() < 0.01 {
+                    self.fling[axis] = 0.0;
+                }
             }
             self.fling *= (-dt * 3.2).exp();
             ctx.request_repaint();
         } else {
             self.fling = Vec2::ZERO;
+        }
+        // smooth wheel scrolling
+        if self.wheel_rest.length() > 0.5 {
+            let step = self.wheel_rest * (1.0 - (-dt * 18.0).exp());
+            self.offset += step;
+            self.wheel_rest -= step;
+            let before = self.offset;
+            self.clamp_offset();
+            if self.offset != before {
+                self.wheel_rest = Vec2::ZERO; // reached the end
+            }
+            ctx.request_repaint();
+        } else if self.wheel_rest != Vec2::ZERO {
+            self.offset += self.wheel_rest;
+            self.wheel_rest = Vec2::ZERO;
+            self.clamp_offset();
+        }
+        self.step_zoom_anim(ctx, now);
+        if let Some(t) = self.pending_toggle {
+            if now - t > self.arbiter.config.double_tap {
+                self.pending_toggle = None;
+                self.chrome_hidden = !self.chrome_hidden;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            }
         }
         if !self.arbiter.is_idle() {
             ctx.request_repaint();
@@ -769,13 +879,14 @@ impl Reader {
         }
     }
 
-    fn tap(&mut self, ctx: &egui::Context, p: Pos2, _kind: PointerKind, now: f64) {
+    fn tap(&mut self, ctx: &egui::Context, p: Pos2, kind: PointerKind, now: f64) {
         // double tap → zoom in / back
         if (self.tool == Tool::Hand || !self.tool.is_tap())
             && let Some(Action::DoubleTap { pos }) = self.arbiter.classify_tap([p.x, p.y], now)
         {
             let target = if self.zoom_relative() > 1.5 { 1.0 / self.zoom_relative() } else { 2.0 };
-            self.zoom_at(pos2(pos[0], pos[1]), target, now);
+            self.pending_toggle = None;
+            self.animate_zoom(pos2(pos[0], pos[1]), target, now);
             return;
         }
         let had_edit = self.editing.is_some();
@@ -807,7 +918,12 @@ impl Reader {
         }
         // tap on a comment selects it (with any non-drawing tool); empty space deselects
         if matches!(self.tool, Tool::Hand | Tool::Select) {
+            let had_selection = self.selected.is_some();
             self.selected = self.annot_at(p);
+            // phones/tablets: tapping the page while reading hides / shows the toolbars
+            if self.selected.is_none() && !had_selection && self.tool == Tool::Hand && kind == PointerKind::Touch {
+                self.pending_toggle = Some(now); // done once it's clearly not a double tap
+            }
             if let Some(id) = self.selected.clone()
                 && let Some(a) = self.find(&id)
                 && matches!(a.kind, Kind::Note { .. })
