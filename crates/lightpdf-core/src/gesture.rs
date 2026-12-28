@@ -135,8 +135,9 @@ pub struct GestureArbiter {
     ptrs: BTreeMap<PointerId, Ptr>,
     /// Baseline for navigation deltas: centroid and spread of the active touches.
     nav_base: Option<([f32; 2], f32, usize)>,
-    vel: [f32; 2],
-    last_nav_t: f64,
+    /// Recent navigation positions (time, accumulated pan, fingers) for fling velocity.
+    trail: std::collections::VecDeque<(f64, [f32; 2], usize)>,
+    pan_sum: [f32; 2],
     last_tap: Option<(f64, [f32; 2])>,
 }
 
@@ -152,7 +153,15 @@ fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
 
 impl GestureArbiter {
     pub fn new(config: Config) -> Self {
-        Self { config, mode: Mode::Idle, ptrs: BTreeMap::new(), nav_base: None, vel: [0.0; 2], last_nav_t: 0.0, last_tap: None }
+        Self {
+            config,
+            mode: Mode::Idle,
+            ptrs: BTreeMap::new(),
+            nav_base: None,
+            trail: Default::default(),
+            pan_sum: [0.0; 2],
+            last_tap: None,
+        }
     }
 
     /// True while markup is being drawn.
@@ -192,8 +201,8 @@ impl GestureArbiter {
     fn start_navigation(&mut self, now: f64) {
         self.mode = Mode::Navigating;
         self.nav_base = self.touch_stats();
-        self.vel = [0.0; 2];
-        self.last_nav_t = now;
+        self.trail.clear();
+        self.trail.push_back((now, self.pan_sum, 1));
     }
 
     /// A pointer went down. `intent` is what the current tool would do with a single pointer
@@ -222,8 +231,8 @@ impl GestureArbiter {
                 Intent::Tap => Mode::Pending { intent, start: pos, t0: now, buf: vec![pos] },
                 Intent::Navigate => {
                     self.nav_base = Some((pos, 0.0, 1));
-                    self.vel = [0.0; 2];
-                    self.last_nav_t = now;
+                    self.trail.clear();
+                    self.trail.push_back((now, self.pan_sum, 1));
                     Mode::Navigating
                 }
             };
@@ -318,15 +327,30 @@ impl GestureArbiter {
         }
         let pan = [c[0] - c0[0], c[1] - c0[1]];
         let zoom = if n >= 2 && s0 > 1.0 && s > 1.0 { s / s0 } else { 1.0 };
-        let dt = (now - self.last_nav_t).max(1e-3) as f32;
-        self.last_nav_t = now;
-        let inst = [pan[0] / dt, pan[1] / dt];
-        // Smoothed velocity for fling
-        self.vel = [self.vel[0] * 0.6 + inst[0] * 0.4, self.vel[1] * 0.6 + inst[1] * 0.4];
+        self.pan_sum = [self.pan_sum[0] + pan[0], self.pan_sum[1] + pan[1]];
+        self.trail.push_back((now, self.pan_sum, n));
+        while self.trail.len() > 2 && now - self.trail[1].0 > 0.1 {
+            self.trail.pop_front();
+        }
         if pan == [0.0, 0.0] && zoom == 1.0 {
             return vec![];
         }
         vec![Action::Navigate { pan, zoom, center: c }]
+    }
+
+    /// Velocity over the last 100 ms of the gesture (points/s). Zero if the finger rested
+    /// before lifting or if the gesture ended as a pinch, like native scroll views.
+    fn fling_velocity(&self, now: f64) -> [f32; 2] {
+        let Some(&(t1, p1, n1)) = self.trail.back() else { return [0.0; 2] };
+        if now - t1 > 0.06 || n1 >= 2 {
+            return [0.0; 2];
+        }
+        let Some(&(t0, p0, _)) = self.trail.iter().find(|s| t1 - s.0 <= 0.1) else { return [0.0; 2] };
+        let dt = (t1 - t0) as f32;
+        if dt < 0.008 {
+            return [0.0; 2];
+        }
+        [(p1[0] - p0[0]) / dt, (p1[1] - p0[1]) / dt]
     }
 
     pub fn up(&mut self, id: PointerId, pos: [f32; 2], now: f64) -> Vec<Action> {
@@ -369,7 +393,8 @@ impl GestureArbiter {
             }
             Mode::Navigating => {
                 if self.ptrs.is_empty() {
-                    out.push(Action::NavigateEnd { velocity: self.vel });
+                    out.push(Action::NavigateEnd { velocity: self.fling_velocity(_now) });
+                    self.trail.clear();
                     self.nav_base = None;
                     // A short, still single-finger touch in navigate mode is a tap.
                 } else {
@@ -661,6 +686,37 @@ mod tests {
         assert!(r.is_empty());
         let m = g.moved(A, [101.0, 100.0], 0.05);
         assert_eq!(m, vec![Navigate { pan: [1.0, 0.0], zoom: 1.0, center: [101.0, 100.0] }]);
+    }
+
+    #[test]
+    fn fling_velocity_from_recent_motion_only() {
+        // steady swipe: 10 pt every 10 ms = 1000 pt/s
+        let mut g = GestureArbiter::default();
+        g.down(A, Touch, [0.0, 500.0], 0.0, Intent::Navigate);
+        for i in 1..=20 {
+            g.moved(A, [0.0, 500.0 - i as f32 * 10.0], i as f64 * 0.01);
+        }
+        let r = g.up(A, [0.0, 300.0], 0.205);
+        let Some(NavigateEnd { velocity }) = r.last() else { panic!("{r:?}") };
+        assert!((velocity[1] + 1000.0).abs() < 60.0, "{velocity:?}");
+        // swipe, then rest before lifting: no fling
+        let mut g = GestureArbiter::default();
+        g.down(A, Touch, [0.0, 500.0], 0.0, Intent::Navigate);
+        for i in 1..=20 {
+            g.moved(A, [0.0, 500.0 - i as f32 * 10.0], i as f64 * 0.01);
+        }
+        let r = g.up(A, [0.0, 300.0], 0.5);
+        assert_eq!(r.last(), Some(&NavigateEnd { velocity: [0.0, 0.0] }));
+        // a pinch doesn't fling
+        let mut g = GestureArbiter::default();
+        g.down(A, Touch, [100.0, 100.0], 0.0, Intent::Navigate);
+        g.down(B, Touch, [200.0, 200.0], 0.0, Intent::Navigate);
+        for i in 1..=10 {
+            g.moved(B, [200.0 + i as f32 * 10.0, 200.0], i as f64 * 0.01);
+        }
+        g.up(B, [300.0, 200.0], 0.105);
+        let r = g.up(A, [100.0, 100.0], 0.11);
+        assert_eq!(r.last(), Some(&NavigateEnd { velocity: [0.0, 0.0] }));
     }
 
     #[test]

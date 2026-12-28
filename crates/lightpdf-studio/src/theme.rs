@@ -99,8 +99,8 @@ pub fn apply(ctx: &egui::Context, p: &Palette, touch: bool) {
 
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, if touch { 8.0 } else { 6.0 });
-        s.spacing.button_padding = if touch { egui::vec2(12.0, 8.0) } else { egui::vec2(9.0, 5.0) };
-        s.spacing.interact_size.y = if touch { 40.0 } else { 28.0 };
+        s.spacing.button_padding = if touch { egui::vec2(12.0, 10.0) } else { egui::vec2(9.0, 5.0) };
+        s.spacing.interact_size.y = if touch { 44.0 } else { 28.0 }; // 44 pt = Apple's minimum touch target
         s.spacing.scroll.bar_width = if touch { 6.0 } else { 9.0 };
         s.spacing.window_margin = egui::Margin::same(16);
         s.spacing.menu_margin = egui::Margin::same(8);

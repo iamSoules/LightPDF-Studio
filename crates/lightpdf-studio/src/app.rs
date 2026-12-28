@@ -162,10 +162,13 @@ impl Studio {
             r.persist_position(&mut self.storage);
         }
         let ctx = self.ctx.clone();
+        let ctx2 = ctx.clone();
         self.tasks.spawn(&ctx, tr("Öffne …"), move |_| {
-            let r = ops::import_pdf(&bytes, password.as_deref());
+            // parsing for display happens here, off the UI thread
+            let r = ops::import_pdf(&bytes, password.as_deref())
+                .and_then(|imp| crate::reader::prepare(&ctx2, &imp.base).map(|p| (imp, p)).map_err(PdfError::Other));
             Box::new(move |s: &mut Studio| match r {
-                Ok(imp) => match Reader::new(&s.ctx, meta.clone(), imp, password, &s.storage) {
+                Ok((imp, prepared)) => match Reader::new(&s.ctx, meta.clone(), imp, prepared, password, &s.storage) {
                     Ok(reader) => {
                         let mut m = meta;
                         m.opened_at = lightpdf_core::model::now_ms();

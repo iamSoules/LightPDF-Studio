@@ -455,14 +455,21 @@ fn render_pool_works_in_background() {
     }
     pool.submit(render::Job::Render { page: 0, scale: 2.0, rotation: 0, region: Some([0.0, 0.0, 100.0, 50.0]), tag: 1 });
     pool.submit(render::Job::Text { page: 3 });
+    let removed =
+        pool.set_tile_queue(vec![render::Job::Tile { page: 1, scale: 2.0, rotation: 0, region: [0.0, 0.0, 256.0, 256.0], key: 42 }]);
+    assert!(removed.is_empty());
     let mut got = 0;
     let mut text = false;
-    while got < 6 {
+    while got < 7 {
         match pool.results.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
             render::Output::Rendered { region: Some(_), bitmap, .. } => {
                 assert_eq!((bitmap.w, bitmap.h), (200, 100));
             }
             render::Output::Rendered { bitmap, .. } => assert_eq!((bitmap.w, bitmap.h), (306, 396)),
+            render::Output::Tile { key, bitmap } => {
+                assert_eq!(key, 42);
+                assert_eq!((bitmap.w, bitmap.h), (512, 512));
+            }
             render::Output::Text { page, text: t } => {
                 assert_eq!(page, 3);
                 assert!(t.string().0.contains("Page 4"));
@@ -473,7 +480,7 @@ fn render_pool_works_in_background() {
     }
     assert!(text);
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert!(woke.load(std::sync::atomic::Ordering::SeqCst) >= 6);
+    assert!(woke.load(std::sync::atomic::Ordering::SeqCst) >= 7);
 }
 
 #[test]

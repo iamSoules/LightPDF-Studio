@@ -12,103 +12,22 @@ fn with_alpha(c: Color32, a: f64) -> Color32 {
 }
 
 impl Reader {
-    /// Requests renders for visible pages and drops textures far away.
+    /// Requests tiles for the viewport and uploads what arrived (bounded per frame).
     pub(super) fn manage_textures(&mut self, ctx: &egui::Context, now: f64) {
-        let ppp = ctx.pixels_per_point() as f64;
-        let max_side = ctx.input(|i| i.max_texture_side).clamp(2048, 8192) as f64;
-        let max_side = if crate::platform::MOBILE { max_side.min(4096.0) } else { max_side };
-        let settled = now - self.last_zoom_change > 0.14 && self.arbiter.active_pointers() < 2;
-        let visible = self.visible_pages(self.canvas.height() * 0.6);
-        let want = self.zoom as f64 * ppp;
-        let Some(pool) = &self.pool else { return };
-        let mut new_tag = false;
-        for &i in &visible {
-            let g = self.geom(i);
-            let big = g.width().max(g.height());
-            let scale = want.min(max_side / big);
-            let have = self.textures.get(&i);
-            let need = match have {
-                None => true,
-                Some(t) => t.rotation != self.view_rot || (settled && ((t.scale / scale) - 1.0).abs() > 0.12),
-            };
-            let pending = self.requested.get(&i).is_some_and(|r| ((r.0 / scale) - 1.0).abs() < 0.05 && r.1 == self.view_rot);
-            if need && !pending {
-                if !new_tag && settled {
-                    self.tag += 1;
-                    new_tag = true;
-                }
-                // while zooming, a quick low-res version first if there's nothing at all
-                let s = if have.is_none() && !settled { scale.min(1.0 * ppp) } else { scale };
-                pool.submit(Job::Render { page: i, scale: s, rotation: self.view_rot, region: None, tag: self.tag });
-                self.requested.insert(i, (s, self.view_rot));
-            }
-        }
-        if new_tag {
-            pool.discard_below(self.tag);
-        }
-        // Detail tile: the page is larger than a texture may be → render only the visible part sharply
-        self.detail_wanted(ctx, max_side, want, settled);
-        // forget textures of far away pages
-        let keep: HashSet<usize> = self.visible_pages(self.canvas.height() * 2.0).into_iter().collect();
-        self.textures.retain(|k, _| keep.contains(k));
-        self.requested.retain(|k, _| keep.contains(k));
-        if self.detail.as_ref().is_some_and(|d| !keep.contains(&d.page) || d.rotation != self.view_rot) {
-            self.detail = None;
-        }
-    }
-
-    fn detail_wanted(&mut self, _ctx: &egui::Context, max_side: f64, want: f64, settled: bool) {
+        let Some(pool) = self.pool.as_ref() else { return };
+        self.tiles.ensure(self.view_rot, self.reading_applied);
+        let ppp = ctx.pixels_per_point();
+        // a new zoom level is rendered once fingers / wheel have been still for a moment
+        let settled = now - self.last_zoom_change > 0.15 && self.arbiter.active_pointers() < 2;
+        let margin = self.canvas.height().max(self.canvas.width()) * 0.75;
+        let pages: Vec<(usize, Rect, lightpdf_core::geom::PageGeom)> =
+            self.visible_pages(margin).into_iter().map(|i| (i, self.page_rect(i), self.geom(i))).collect();
+        let canvas = self.canvas;
+        self.tiles.update(ctx, pool, &pages, canvas, self.zoom, ppp, settled);
         if !settled {
-            return;
+            // keep checking until the zoom settles, then sharp tiles get requested
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
-        let page = self.current_page;
-        if page >= self.pages.len() {
-            return;
-        }
-        let g = self.geom(page);
-        if g.width().max(g.height()) * want <= max_side {
-            self.detail = None;
-            self.detail_req = None;
-            return;
-        }
-        let pr = self.page_rect(page);
-        let vis = pr.intersect(self.canvas.expand(64.0));
-        if !vis.is_positive() {
-            return;
-        }
-        let z = self.zoom as f64;
-        let region = [
-            ((vis.min.x - pr.min.x) as f64 / z).max(0.0),
-            ((vis.min.y - pr.min.y) as f64 / z).max(0.0),
-            ((vis.max.x - pr.min.x) as f64 / z).min(g.width()),
-            ((vis.max.y - pr.min.y) as f64 / z).min(g.height()),
-        ];
-        let covered = |r: &lightpdf_core::model::Rect, s: f64| {
-            r[0] <= region[0] + 0.5
-                && r[1] <= region[1] + 0.5
-                && r[2] >= region[2] - 0.5
-                && r[3] >= region[3] - 0.5
-                && ((s / want) - 1.0).abs() < 0.05
-        };
-        if self.detail.as_ref().is_some_and(|d| d.page == page && covered(&d.region, d.scale)) {
-            return;
-        }
-        if self.detail_req.as_ref().is_some_and(|d| d.0 == page && covered(&d.1, d.2) && d.3 == self.view_rot) {
-            return;
-        }
-        // a bit of margin so small pans don't need a new tile
-        let m = 0.15;
-        let (w, h) = (region[2] - region[0], region[3] - region[1]);
-        let region = [
-            (region[0] - w * m).max(0.0),
-            (region[1] - h * m).max(0.0),
-            (region[2] + w * m).min(g.width()),
-            (region[3] + h * m).min(g.height()),
-        ];
-        if let Some(pool) = &self.pool {
-            pool.submit(Job::Render { page, scale: want, rotation: self.view_rot, region: Some(region), tag: self.tag });
-        }
-        self.detail_req = Some((page, region, want, self.view_rot));
     }
 
     pub(super) fn paint(&mut self, ctx: &egui::Context, painter: &Painter, pal: &Palette, reading: Reading) {
@@ -131,17 +50,9 @@ impl Reader {
                 Color32::from_black_alpha(if pal.dark { 90 } else { 28 }),
             ));
             painter.rect_filled(r, 0.0, paper);
-            if let Some(t) = self.textures.get(&i) {
-                painter.image(t.tex.id(), r, UV, tint);
-            }
-            if let Some(d) = self.detail.as_ref().filter(|d| d.page == i && d.rotation == self.view_rot) {
-                let z = self.zoom;
-                let dr = Rect::from_min_max(
-                    r.min + vec2(d.region[0] as f32, d.region[1] as f32) * z,
-                    r.min + vec2(d.region[2] as f32, d.region[3] as f32) * z,
-                );
-                painter.image(d.tex.id(), dr, UV, tint);
-            }
+            let g = self.geom(i);
+            let canvas = self.canvas;
+            self.tiles.paint_page(painter, i, r, &g, self.zoom, canvas, tint);
         }
         let clip = painter.clone().with_clip_rect(self.canvas);
         // search hits
