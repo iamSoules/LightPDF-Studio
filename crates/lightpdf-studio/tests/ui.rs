@@ -489,3 +489,81 @@ fn phone_and_tablet_layouts_are_accessible() {
         }
     }
 }
+
+fn unpack_v2_fixture(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lp-v2ui-{}", lightpdf_core::model::uid()));
+    let f = std::fs::File::open(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../lightpdf-core/tests/fixtures").join(name))
+        .unwrap();
+    zip::ZipArchive::new(f).unwrap().extract(&dir).unwrap();
+    dir
+}
+
+fn wait(h: &mut Harness<'static, Studio>, mut done: impl FnMut(&Studio) -> bool) {
+    for _ in 0..2000 {
+        h.step();
+        if done(h.state()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    panic!("timed out");
+}
+
+#[test]
+fn imports_everything_from_lightpdf_studio_2() {
+    let root = unpack_v2_fixture("v2-profile2.zip");
+    let dir = std::env::temp_dir().join(format!("lightpdf-ui-{}", lightpdf_core::model::uid()));
+    let mut h = Harness::builder()
+        .with_size([1000.0, 800.0])
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(10_000)
+        .build_eframe(move |cc| Studio::with_dir(cc, dir, false));
+    h.step();
+
+    // 1. found by searching, the question shows what's there
+    let ctx = h.ctx.clone();
+    h.state_mut().migration.start_scan(&ctx, vec![root.clone()], true);
+    wait(&mut h, |s| s.migration.offer.is_some());
+    let sum = h.state().migration.offer.as_ref().unwrap().summary.clone();
+    assert_eq!((sum.pdfs, sum.comments, sum.folders, sum.signatures), (2, 3, 1, 2));
+
+    // 2. import
+    let o = h.state_mut().migration.offer.take().unwrap();
+    lightpdf_studio::migrate::start_import(h.state_mut(), o.summary.source, true);
+    wait(&mut h, |s| s.storage.lib.v2.imported);
+    let lib = &h.state().storage.lib;
+    let mut names: Vec<_> = lib.docs.iter().map(|d| d.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["Großes Handbuch – Ümlaut", "Kleiner Vertrag (neu)"]);
+    let d1 = lib.docs.iter().find(|d| d.id == "d1").unwrap();
+    assert_eq!((d1.folder_id.as_deref(), d1.starred, d1.pages), (Some("f1"), true, 6));
+    let d2 = lib.docs.iter().find(|d| d.id == "d2").unwrap();
+    assert_eq!((d2.last_page, d2.path.as_deref()), (2, None), "a v2 path that doesn't exist here is dropped");
+    assert_eq!(lib.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Verträge"]);
+    assert_eq!(lib.signatures.len(), 2);
+    for sig in &lib.signatures {
+        assert!(std::fs::read(h.state().storage.signature_path(&sig.id)).unwrap().starts_with(b"\x89PNG"));
+    }
+    let st = &lib.settings;
+    assert_eq!((st.author.as_str(), st.english, st.grid), ("Olli", false, false));
+    assert_eq!(st.theme, lightpdf_studio::storage::ThemeMode::Dark);
+    assert_eq!(st.reading, lightpdf_studio::storage::Reading::Sepia);
+    assert_eq!(st.sort, lightpdf_studio::storage::SortBy::Name);
+
+    // 3. the document opens with its comments as editable objects
+    h.state_mut().open_doc_id("d1");
+    wait(&mut h, |s| matches!(&s.screen, Screen::Reader(r) if r.page_count() > 0));
+    assert_eq!(rd(&h).annots.len(), 3);
+    assert!(rd(&h).annots.iter().any(|a| a.note.as_deref() == Some("Wichtig ✓")));
+
+    // 4. importing again duplicates nothing
+    let n = h.state().storage.lib.docs.len();
+    lightpdf_studio::migrate::start_import(h.state_mut(), sum.source.clone(), true);
+    for _ in 0..300 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    assert_eq!(h.state().storage.lib.docs.len(), n);
+    assert_eq!(h.state().storage.lib.signatures.len(), 2);
+    let _ = std::fs::remove_dir_all(root);
+}

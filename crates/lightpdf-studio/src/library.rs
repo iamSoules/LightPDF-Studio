@@ -195,7 +195,7 @@ fn view_and_sort(s: &mut Studio, ui: &mut egui::Ui, with_label: bool) {
         });
     if !with_label {
         // no visible label on phones: screen readers still get a name
-        r.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, tr("Sortieren")));
+        r.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, tr("Sortieren")));
     }
     if s.storage.lib.settings.sort != sort {
         s.storage.save();
@@ -235,6 +235,11 @@ pub fn show(s: &mut Studio, ui: &mut egui::Ui) {
                         }
                         if ui.button(format!("🗋  {}", tr("Leeres PDF"))).clicked() {
                             crate::dialogs::create_blank(s);
+                        }
+                        if ui.button(format!("⇪  {}", tr("Aus LightPDF Studio 2 übernehmen …"))).clicked() {
+                            let ctx = ui.ctx().clone();
+                            s.migration.start_scan(&ctx, crate::platform::v2_roots(), true);
+                            ui.close();
                         }
                         ui.separator();
                         if ui.button(format!("⚙  {}", tr("Einstellungen"))).clicked() {
@@ -289,7 +294,11 @@ pub fn show(s: &mut Studio, ui: &mut egui::Ui) {
                         let sel = *f == Filter::Folder(fo.id.clone());
                         let r = ui.selectable_label(
                             sel,
-                            RichText::new(format!("● {}", fo.name)).color(if sel { pal.text } else { theme::color_of(&fo.color) }),
+                            RichText::new(format!("{} {}", crate::icons::FOLDER, fo.name)).color(if sel {
+                                pal.text
+                            } else {
+                                theme::color_of(&fo.color)
+                            }),
                         );
                         if r.clicked() {
                             *f = Filter::Folder(fo.id.clone());

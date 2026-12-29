@@ -30,6 +30,16 @@ pub fn native_dialogs() -> bool {
 mod imp {
     use super::*;
 
+    /// Where LightPDF Studio 2 (Electron) kept its data.
+    pub fn v2_roots() -> Vec<PathBuf> {
+        let cfg = directories::BaseDirs::new().map(|b| b.config_dir().to_path_buf());
+        lightpdf_core::v2import::default_roots(cfg.as_deref(), None)
+    }
+
+    pub fn pick_folder(title: &str) -> Option<PathBuf> {
+        rfd::FileDialog::new().set_title(title).pick_folder()
+    }
+
     pub fn data_dir() -> PathBuf {
         directories::ProjectDirs::from("org", "LightPDF", "LightPDF Studio")
             .map(|d| d.data_dir().to_path_buf())
@@ -110,6 +120,15 @@ pub mod imp {
 
     pub fn data_dir() -> PathBuf {
         APP.get().and_then(|a| a.internal_data_path()).unwrap_or_else(|| PathBuf::from("/data/local/tmp/lightpdf"))
+    }
+
+    /// v3 replaced v2 in place (same app): v2's WebView data is in our own app folder.
+    pub fn v2_roots() -> Vec<PathBuf> {
+        lightpdf_core::v2import::default_roots(None, Some(&data_dir()))
+    }
+
+    pub fn pick_folder(_title: &str) -> Option<PathBuf> {
+        None
     }
 
     fn with_env<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::errors::Result<R>) -> Result<R, String> {
@@ -391,6 +410,15 @@ mod imp {
 
     fn documents() -> PathBuf {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents")).unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// There was no LightPDF Studio 2 for iOS.
+    pub fn v2_roots() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    pub fn pick_folder(_title: &str) -> Option<PathBuf> {
+        None
     }
 
     pub fn data_dir() -> PathBuf {

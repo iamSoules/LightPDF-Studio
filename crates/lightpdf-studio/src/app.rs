@@ -67,6 +67,8 @@ pub struct Studio {
     last_focus: bool,
     pub show_settings: bool,
     pub show_about: bool,
+    /// Import from LightPDF Studio 2.
+    pub migration: crate::migrate::Migration,
 }
 
 impl Studio {
@@ -96,6 +98,7 @@ impl Studio {
             last_focus: true,
             show_settings: false,
             show_about: false,
+            migration: Default::default(),
         };
         let scale = s.storage.lib.settings.ui_scale;
         if (scale - 1.0).abs() > 0.01 {
@@ -103,8 +106,19 @@ impl Studio {
         }
         if incoming {
             s.take_incoming();
+            // data of LightPDF Studio 2 on this device? (asked once)
+            if !s.storage.lib.v2.imported && !s.storage.lib.v2.dismissed {
+                let ctx = s.ctx.clone();
+                s.migration.start_scan(&ctx, platform::v2_roots(), false);
+            }
         }
         s
+    }
+
+    /// After settings were changed from outside the settings window (e.g. by an import).
+    pub fn settings_changed(&mut self) {
+        crate::i18n::set_english(self.storage.lib.settings.english);
+        self.applied_theme = None;
     }
 
     // ------------------------------------------------------------------ toasts
@@ -538,6 +552,7 @@ impl eframe::App for Studio {
             }
         }
         self.password_window(&ctx);
+        crate::migrate::ui(self, &ctx);
         if self.show_settings {
             self.settings_window(&ctx);
         }

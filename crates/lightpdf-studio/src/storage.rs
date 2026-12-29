@@ -131,11 +131,20 @@ pub struct SavedSignature {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LibraryFile {
+    /// Import from LightPDF Studio 2: done / "don't ask again".
+    pub v2: V2State,
     pub settings: Settings,
     pub docs: Vec<DocMeta>,
     pub folders: Vec<Folder>,
     pub signatures: Vec<SavedSignature>,
     pub stamps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct V2State {
+    pub imported: bool,
+    pub dismissed: bool,
 }
 
 pub struct Storage {

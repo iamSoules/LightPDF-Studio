@@ -24,6 +24,14 @@ Version 3 ist eine Neuentwicklung von LightPDF Studio 2 (React + Electron + Capa
 - **Touch:** Wischen mit echter Fingergeschwindigkeit (ruht der Finger vor dem Loslassen, gibt es keinen Schwung), Doppeltipp zoomt animiert, langes Drücken öffnet das Kontextmenü eines Kommentars, ein Tippen blendet beim Lesen die Leisten aus, Bedienelemente mindestens 44 pt.
 - **Desktop:** Mausrad gleitet statt zu springen (Trackpads bleiben 1:1), Rechtsklick-Menü für Kommentare, Strg+Rad/Trackpad-Zoom, Tastaturkürzel, Hover-Cursor.
 
+### Umstieg von LightPDF Studio 2
+
+Version 3 übernimmt alles aus Version 2: Dokumente samt Kommentaren (wieder bearbeitbar), Ordner, Markierungen, Lesepositionen, gespeicherte Unterschriften und Einstellungen. Beim ersten Start sucht die App die alten Daten und fragt einmal nach; später geht es über ☰ → „Aus LightPDF Studio 2 übernehmen …“.
+
+- **Android:** v3 ersetzt v2 als Update (gleiche App), die alten Daten liegen noch im App-Ordner und werden direkt gelesen.
+- **Desktop:** aus dem Datenordner der Electron-App (`~/Library/Application Support/LightPDF Studio`, `%APPDATA%\LightPDF Studio`, `~/.config/LightPDF Studio`); liegt er woanders, lässt er sich auswählen.
+- v2 speicherte alles in der IndexedDB ihres eingebauten Chromium. v3 liest diese direkt (LevelDB, Snappy, V8-Werte, Blob-Dateien) – in reinem Rust, nur lesend, die alten Daten bleiben unverändert. Word-/EPUB-Dateien werden nicht übernommen.
+
 ## Funktionen
 
 | Bereich | Funktionen |

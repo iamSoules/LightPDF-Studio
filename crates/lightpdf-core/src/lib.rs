@@ -10,3 +10,4 @@ pub mod ops;
 pub mod pdfdoc;
 pub mod render;
 pub mod text;
+pub mod v2import;

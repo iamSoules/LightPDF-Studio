@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "lightpdf-core"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "base64",
  "flate2",
@@ -2241,12 +2241,13 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "snap",
  "zip",
 ]
 
 [[package]]
 name = "lightpdf-studio"
-version = "3.0.2"
+version = "3.1.0"
 dependencies = [
  "android_logger",
  "directories",
@@ -2262,6 +2263,7 @@ dependencies = [
  "serde_json",
  "winit",
  "winresource",
+ "zip",
 ]
 
 [[package]]
@@ -3795,6 +3797,12 @@ checksum = "dd538fb6910ac1099850255cf94a94df6551fbdd602454387d0adb2d1ca6dead"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"

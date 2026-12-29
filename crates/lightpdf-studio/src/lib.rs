@@ -9,6 +9,7 @@ pub mod dialogs;
 pub mod i18n;
 pub mod icons;
 pub mod library;
+pub mod migrate;
 pub mod organizer;
 pub mod platform;
 pub mod reader;

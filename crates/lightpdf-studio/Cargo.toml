@@ -38,6 +38,7 @@ winresource = "0.1"
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["eframe"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # iOS has no OpenGL: render with wgpu (Metal)
 [target.'cfg(target_os = "ios")'.dependencies]
